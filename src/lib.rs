@@ -131,6 +131,13 @@
 
 mod backend;
 
+// What a macOS save panel is given, and what it returns, are decided by functions of strings in a
+// file of their own. The tests of every other host compile them too, so that they run without a Mac.
+#[cfg(all(test, not(target_os = "macos")))]
+#[allow(dead_code)]
+#[path = "backend/macos/file_dialog/save_name.rs"]
+mod macos_save_name;
+
 mod file_handle;
 pub use file_handle::FileHandle;
 

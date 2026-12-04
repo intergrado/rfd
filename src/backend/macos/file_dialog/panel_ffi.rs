@@ -20,7 +20,7 @@ use super::super::{
     modal_future::{AsModal, InnerModal},
     utils::{FocusManager, PolicyManager},
 };
-use super::save_name::{self, Correction};
+use super::save_name::{self, Correction, PanelNaming};
 use crate::backend::macos::utils::window_from_raw_window_handle;
 use crate::file_dialog::Filter;
 use crate::message_dialog::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
@@ -151,13 +151,31 @@ fn utype_for_extension(ext: &str) -> Option<Retained<UTType>> {
 }
 
 fn utypes_for_filter(filter: &Filter) -> Retained<NSArray<UTType>> {
-    let types: Vec<_> = filter
-        .extensions
-        .iter()
-        .filter_map(|ext| utype_for_extension(ext))
-        .collect();
+    utypes(&filter.extensions, utype_for_extension)
+}
+
+fn utypes(
+    extensions: &[String],
+    utype: impl Fn(&str) -> Option<Retained<UTType>>,
+) -> Retained<NSArray<UTType>> {
+    let types: Vec<_> = extensions.iter().filter_map(|ext| utype(ext)).collect();
 
     NSArray::from_retained_slice(&types)
+}
+
+/// A type of our own for `ext`: the one the system gives for `ext` that conforms to a ZIP archive.
+/// Where no installed application declares such a type, as for a Visio or a picture type, the
+/// system makes a dynamic one, which prefers `ext`. `save_name::panel_naming` checks that it does.
+fn own_type_for_extension(ext: &str) -> Option<Retained<UTType>> {
+    unsafe {
+        let archive = UTType::typeWithIdentifier(&NSString::from_str("public.zip-archive"))?;
+        UTType::typeWithFilenameExtension_conformingToType(&NSString::from_str(ext), &archive)
+    }
+}
+
+fn preferred_extension(utype: Option<Retained<UTType>>) -> Option<String> {
+    let preferred = unsafe { utype?.preferredFilenameExtension() };
+    preferred.map(|preferred| preferred.to_string())
 }
 
 trait PanelExt {
@@ -223,24 +241,33 @@ impl PanelExt for Retained<NSOpenPanel> {
 }
 
 struct FormatOption {
+    // The types the panel is given, see `naming`: none when it is `PanelNaming::Free`
     types: Retained<NSArray<UTType>>,
     extensions: Vec<String>,
-    // Whether the panel can be given `types`, see `save_name::format_is_exact`. When it can't, the
-    // panel would change the extension of the name to the one its type prefers, so it is left to
-    // accept any name.
-    exact: bool,
+    // The extensions the panel may write in place of one of `extensions`, see
+    // `save_name::substitute_extensions`
+    substitutes: Vec<String>,
+    // What the panel is told of the format, see `save_name::panel_naming`. A panel names a file
+    // by the type of the extension it finds, and an installed application may declare one that
+    // prefers another extension, so a format whose system types do that gets types of our own.
+    naming: PanelNaming,
 }
 
 impl FormatOption {
     fn new(filter: &Filter) -> Self {
-        let exact = save_name::format_is_exact(&filter.extensions, |ext| {
-            let preferred = unsafe { utype_for_extension(ext)?.preferredFilenameExtension() };
-            preferred.map(|preferred| preferred.to_string())
-        });
+        let systems = |ext: &str| preferred_extension(utype_for_extension(ext));
+        let ours = |ext: &str| preferred_extension(own_type_for_extension(ext));
+        let naming = save_name::panel_naming(&filter.extensions, systems, ours);
+        let types = match naming {
+            PanelNaming::Systems => utypes_for_filter(filter),
+            PanelNaming::Ours => utypes(&filter.extensions, own_type_for_extension),
+            PanelNaming::Free => NSArray::from_retained_slice(&[]),
+        };
         Self {
-            types: utypes_for_filter(filter),
+            types,
             extensions: filter.extensions.clone(),
-            exact,
+            substitutes: save_name::substitute_extensions(&filter.extensions, systems),
+            naming,
         }
     }
 }
@@ -263,25 +290,19 @@ impl PanelSettings {
     }
 }
 
-/// Gives the panel what the format needs: its types when it is exact, and its own settings
-/// (`original`). When it is not exact, every type, with other file types allowed, and the
-/// extension shown: a panel that hides the extension takes the type of the name from the
-/// extension in the name field, and returns the preferred extension of that type, whatever types
-/// it is allowed.
+/// Gives the panel what the format needs: its types and, for the system's own, the panel's own
+/// settings (`original`). For types of our own, or none, other file types are allowed, and the
+/// extension is shown: a panel that hides the extension takes the type of the name from the
+/// extension in the name field, and returns the preferred extension of that type.
 fn apply_format(panel: &NSSavePanel, option: &FormatOption, original: PanelSettings) {
-    if option.exact {
-        unsafe {
-            panel.setAllowedContentTypes(&option.types);
-            panel.setAllowsOtherFileTypes(original.allows_other_file_types);
-            panel.setExtensionHidden(original.extension_hidden);
-        }
-    } else {
-        let any: Vec<Retained<UTType>> = Vec::new();
-        unsafe {
-            panel.setAllowedContentTypes(&NSArray::from_retained_slice(&any));
-            panel.setAllowsOtherFileTypes(true);
-            panel.setExtensionHidden(false);
-        }
+    let (other, hidden) = match option.naming {
+        PanelNaming::Systems => (original.allows_other_file_types, original.extension_hidden),
+        PanelNaming::Ours | PanelNaming::Free => (true, false),
+    };
+    unsafe {
+        panel.setAllowedContentTypes(&option.types);
+        panel.setAllowsOtherFileTypes(other);
+        panel.setExtensionHidden(hidden);
     }
 }
 
@@ -321,13 +342,15 @@ define_class!(
             // The name is read before the allowed types change, and set after them, so the panel
             // never sees a name whose extension is not allowed.
             let name = unsafe { ivars.panel.nameFieldStringValue() }.to_string();
-            let previous_extensions = ivars
-                .options
-                .get(previous)
-                .map_or(&[][..], |previous| &previous.extensions);
+            let previous = ivars.options.get(previous);
+            let replaceable = save_name::replaceable_extensions(
+                previous.map_or(&[][..], |previous| &previous.extensions),
+                previous.map_or(&[][..], |previous| &previous.substitutes),
+                &option.substitutes,
+            );
             let renamed = save_name::name_for_format(
                 &name,
-                previous_extensions,
+                &replaceable,
                 ivars.file_name.as_deref(),
                 &option.extensions,
             );
@@ -371,22 +394,27 @@ impl SavePanelHandler {
         }
     }
 
-    /// What to do with `path`, the file the panel returned, when the selected format is not
-    /// exact: the name `save_name::returned_name` gives for it, if it is not the panel's, and
-    /// whether a file has that name. The panel may not have kept the extension of the name field,
-    /// or the name has none. `name_field` is what the name field holds.
+    /// What to do with `path`, the file the panel returned: the name `save_name::corrected_name`
+    /// gives for it, if it is not the panel's, and whether a file has that name. The panel may not
+    /// have kept the extension of the name field, or the name has none. `name_field` is what the
+    /// name field holds.
     fn corrected_path(&self, path: &Path, name_field: &str) -> Correction {
         let ivars = self.ivars();
         let Some(option) = ivars.options.get(ivars.selected.get()) else {
             return Correction::Panels;
         };
-        if option.exact {
-            return Correction::Panels;
-        }
         let renamed = path
             .file_name()
             .and_then(|name| name.to_str())
-            .and_then(|name| save_name::returned_name(name, name_field, &option.extensions))
+            .and_then(|name| {
+                save_name::corrected_name(
+                    option.naming,
+                    name,
+                    name_field,
+                    &option.extensions,
+                    &option.substitutes,
+                )
+            })
             .map(|name| path.with_file_name(name));
         save_name::correction(path, renamed, Path::exists)
     }
@@ -686,12 +714,16 @@ impl Panel {
 mod tests {
     use super::*;
 
-    fn exact(extensions: &[&str]) -> bool {
+    fn naming(extensions: &[&str]) -> PanelNaming {
         FormatOption::new(&Filter {
             name: "Format".to_string(),
             extensions: extensions.iter().map(|ext| ext.to_string()).collect(),
         })
-        .exact
+        .naming
+    }
+
+    fn exact(extensions: &[&str]) -> bool {
+        naming(extensions) == PanelNaming::Systems
     }
 
     /// The types the system itself declares for these extensions prefer them.
@@ -706,5 +738,18 @@ mod tests {
         assert!(!exact(&["*"]));
         assert!(!exact(&[""]));
         assert!(!exact(&[]));
+    }
+
+    /// Whatever the installed applications declare, a Visio or a picture format gets types, and
+    /// our own type prefers the extension it was made for.
+    #[test]
+    fn a_format_gets_types_that_prefer_its_extensions() {
+        for extensions in [&["vsdx"][..], &["jpg"][..], &["jpg", "jpeg"][..]] {
+            assert_ne!(naming(extensions), PanelNaming::Free, "{extensions:?}");
+        }
+        assert_eq!(
+            preferred_extension(own_type_for_extension("vsdx")),
+            Some("vsdx".to_string())
+        );
     }
 }

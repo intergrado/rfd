@@ -69,6 +69,89 @@ pub(super) fn format_is_exact(
             .all(|ext| preferred(ext).is_some_and(|preferred| preferred.eq_ignore_ascii_case(ext)))
 }
 
+/// The extensions a save panel may write in place of one of a format's own: the preferred
+/// extension, by `preferred`, of the type of each of `extensions` when it is another one that the
+/// format does not list. A panel takes the type of a name from its extension, and an installed
+/// application may declare one type for several extensions whose preferred extension is not the
+/// format's (LibreOffice gives `vsd` for every Visio extension), so a name the format gave can come
+/// back with that one. A format whose types prefer their own extensions has none.
+pub(super) fn substitute_extensions(
+    extensions: &[String],
+    preferred: impl Fn(&str) -> Option<String>,
+) -> Vec<String> {
+    let mut substitutes: Vec<String> = Vec::new();
+    for ext in extensions
+        .iter()
+        .filter(|ext| !ext.is_empty() && *ext != "*")
+    {
+        if let Some(other) = preferred(ext) {
+            if !has_extension(extensions, &other) && !has_extension(&substitutes, &other) {
+                substitutes.push(other);
+            }
+        }
+    }
+    substitutes
+}
+
+/// The extensions of a name that are not the person's own when another format is selected: the ones
+/// of the format selected until now, and the ones a panel may have written for either of the two
+/// (see [`substitute_extensions`]).
+pub(super) fn replaceable_extensions(
+    previous: &[String],
+    previous_substitutes: &[String],
+    selected_substitutes: &[String],
+) -> Vec<String> {
+    [previous, previous_substitutes, selected_substitutes].concat()
+}
+
+/// What a save panel is told of a format, which decides what the panel may write on a name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PanelNaming {
+    /// The types the system gives for the format's extensions, which prefer them
+    /// ([`format_is_exact`]). The panel names the file by them, and its path is used as it is.
+    Systems,
+    /// Types of our own, one for each extension, that prefer it, so the panel writes no other
+    /// extension. The panel asks the person about a name that ends in another one, and the answer
+    /// is used as it is.
+    Ours,
+    /// No types, with every name allowed: the panel writes the extension that the type of the
+    /// name prefers.
+    Free,
+}
+
+/// What to tell a save panel of a format. `systems` gives the preferred extension of the type the
+/// system gives for an extension, and `ours` that of the type of our own made for it, if one can be.
+pub(super) fn panel_naming(
+    extensions: &[String],
+    systems: impl Fn(&str) -> Option<String>,
+    ours: impl Fn(&str) -> Option<String>,
+) -> PanelNaming {
+    if format_is_exact(extensions, systems) {
+        PanelNaming::Systems
+    } else if format_is_exact(extensions, ours) {
+        PanelNaming::Ours
+    } else {
+        PanelNaming::Free
+    }
+}
+
+/// The name to return for a save panel that returned `raw`, or `None` when `raw` should stay, for
+/// a format the panel was told of as `naming`. See [`returned_name`] for the other arguments.
+pub(super) fn corrected_name(
+    naming: PanelNaming,
+    raw: &str,
+    field: &str,
+    selected: &[String],
+    substitutes: &[String],
+) -> Option<String> {
+    match naming {
+        PanelNaming::Systems => None,
+        // A name that ends in another type's extension is one the panel asked about
+        PanelNaming::Ours => returned_name(raw, field, selected, &[]),
+        PanelNaming::Free => returned_name(raw, field, selected, substitutes),
+    }
+}
+
 /// The name a save panel returned, with the first extension of the selected format when it has no
 /// extension, or `None` when it should stay as it is.
 ///
@@ -82,25 +165,40 @@ pub(super) fn name_with_format_extension(name: &str, selected: &[String]) -> Opt
 /// - `raw` is the name of the file the panel returned.
 /// - `field` is what the panel's name field holds.
 /// - `selected` holds the extensions of the selected format.
+/// - `substitutes` holds the extensions the panel may write for them, see
+///   [`substitute_extensions`].
 ///
 /// This is for a format that is not exact. The panel may still return an extension of its own for
 /// the one in the name field (it does when it hides the extension: it takes the name's type
 /// from the extension, and the type may prefer another), so `field` is returned when `raw` does not
-/// end in an extension the format lists, `field` does, and both are names of the same file. Else a
-/// `raw` with no extension gets the first extension of the format, see
-/// [`name_with_format_extension`]. An extension the person typed is kept.
-pub(super) fn returned_name(raw: &str, field: &str, selected: &[String]) -> Option<String> {
+/// end in an extension the format lists, `field` does, and both are names of the same file. A
+/// `raw` that ends in one of `substitutes` gets the first extension of the format instead: the
+/// panel shows and returns that extension even when the name field has it too, and a name the
+/// person typed with it cannot be told apart from the panel's. Else a `raw` with no extension gets
+/// the first extension of the format, see [`name_with_format_extension`]. Any other extension the
+/// person typed is kept.
+pub(super) fn returned_name(
+    raw: &str,
+    field: &str,
+    selected: &[String],
+    substitutes: &[String],
+) -> Option<String> {
     let lists = |name: &str| {
         split_extension(name).is_some_and(|(_, extension)| has_extension(selected, extension))
     };
-    let usable = selected
+    let first = selected
         .first()
-        .is_some_and(|ext| !ext.is_empty() && ext != "*");
-    if !usable || lists(raw) {
+        .filter(|ext| !ext.is_empty() && *ext != "*")?;
+    if lists(raw) {
         return None;
     }
     if lists(field) && stem(raw) == stem(field) {
         return Some(field.to_string());
+    }
+    if let Some((stem, extension)) = split_extension(raw) {
+        if has_extension(substitutes, extension) {
+            return Some(format!("{stem}.{first}"));
+        }
     }
     name_with_format_extension(raw, selected)
 }
@@ -436,9 +534,204 @@ mod tests {
         assert_eq!(named("", &["fancy"]), None);
     }
 
+    /// What a Mac with LibreOffice gives (read there on 2026-12-04, with
+    /// `UTType(filenameExtension:)`): one type for every Visio extension, whose preferred extension
+    /// is `vsd`.
+    fn libreoffice(ext: &str) -> Option<String> {
+        match ext.to_ascii_lowercase().as_str() {
+            "vsd" | "vss" | "vst" | "vdx" | "vsx" | "vtx" | "vsdx" | "vsdm" | "vssx" | "vssm"
+            | "vstx" | "vstm" => Some("vsd".to_string()),
+            "diacraft" => Some("diacraft".to_string()),
+            "odg" => Some("odg".to_string()),
+            "drawio" => Some("drawio".to_string()),
+            _ => None,
+        }
+    }
+
+    const VISIO: [&str; 6] = ["vsdx", "vsdm", "vssx", "vssm", "vstx", "vstm"];
+
+    #[test]
+    fn a_visio_format_is_not_exact_where_one_type_prefers_vsd_for_all_of_them() {
+        for ext in VISIO {
+            assert!(!format_is_exact(&exts(&[ext]), libreoffice), "{ext}");
+            assert_eq!(
+                substitute_extensions(&exts(&[ext]), libreoffice),
+                exts(&["vsd"]),
+                "{ext}"
+            );
+        }
+        for ext in ["diacraft", "odg", "drawio"] {
+            assert!(format_is_exact(&exts(&[ext]), libreoffice), "{ext}");
+            assert!(
+                substitute_extensions(&exts(&[ext]), libreoffice).is_empty(),
+                "{ext}"
+            );
+        }
+    }
+
+    #[test]
+    fn substitutes_are_each_named_once_and_never_one_the_format_lists() {
+        assert_eq!(
+            substitute_extensions(&exts(&["vsdx", "vssx"]), libreoffice),
+            exts(&["vsd"])
+        );
+        assert!(substitute_extensions(&exts(&["vsdx", "vsd"]), libreoffice).is_empty());
+        assert!(substitute_extensions(&exts(&["*"]), libreoffice).is_empty());
+        assert!(substitute_extensions(&exts(&["ghost"]), libreoffice).is_empty());
+    }
+
+    /// The name that follows a switch from `previous` to `selected`, as the panel's handler works
+    /// it out.
+    fn switched(name: &str, previous: &str, selected: &str) -> Option<String> {
+        let previous = exts(&[previous]);
+        let selected = exts(&[selected]);
+        let replaceable = replaceable_extensions(
+            &previous,
+            &substitute_extensions(&previous, libreoffice),
+            &substitute_extensions(&selected, libreoffice),
+        );
+        name_for_format(name, &replaceable, Some("Drawing3.diacraft"), &selected)
+    }
+
+    #[test]
+    fn choosing_a_visio_format_gives_its_own_extension() {
+        for ext in VISIO {
+            assert_eq!(
+                switched("Drawing3.diacraft", "diacraft", ext),
+                Some(format!("Drawing3.{ext}")),
+                "{ext}"
+            );
+            // A bare name gets it too
+            assert_eq!(
+                switched("foo", "diacraft", ext),
+                Some(format!("foo.{ext}")),
+                "{ext}"
+            );
+            // The `vsd` the panel writes is not the person's, even before any other Visio format
+            // was selected
+            assert_eq!(
+                switched("Drawing3.vsd", "diacraft", ext),
+                Some(format!("Drawing3.{ext}")),
+                "{ext}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_vsd_the_panel_wrote_for_a_format_goes_when_another_is_selected() {
+        assert_eq!(
+            switched("Drawing3.vsd", "vsdx", "vsdm"),
+            Some("Drawing3.vsdm".to_string())
+        );
+        assert_eq!(
+            switched("Drawing3.vsd", "vsdx", "odg"),
+            Some("Drawing3.odg".to_string())
+        );
+        assert_eq!(
+            switched("Drawing3.vsd", "vsdx", "diacraft"),
+            Some("Drawing3.diacraft".to_string())
+        );
+        // Any other extension the person typed is theirs
+        assert_eq!(switched("notes.txt", "vsdx", "odg"), None);
+    }
+
+    #[test]
+    fn the_preferred_extension_of_the_formats_type_is_not_returned() {
+        let selected = exts(&["vsdx"]);
+        let substitutes = substitute_extensions(&selected, libreoffice);
+        let returned = |raw: &str, field: &str| returned_name(raw, field, &selected, &substitutes);
+        let vsdx = |stem: &str| Some(format!("{stem}.vsdx"));
+        // The panel wrote `vsd` in the name field and returned it
+        assert_eq!(returned("Drawing3.vsd", "Drawing3.vsd"), vsdx("Drawing3"));
+        assert_eq!(returned("Drawing3.VSD", "Drawing3.VSD"), vsdx("Drawing3"));
+        // The name field kept the format's own extension and the panel returned `vsd`
+        assert_eq!(returned("Drawing3.vsd", "Drawing3.vsdx"), vsdx("Drawing3"));
+        // A bare name
+        assert_eq!(returned("foo", "foo"), vsdx("foo"));
+        // `foo.vsd` typed by the person: it is the panel's own extension, so it is replaced too
+        assert_eq!(returned("foo.vsd", "foo.vsd"), vsdx("foo"));
+        // The format's own, and any other typed extension, stay
+        assert_eq!(returned("foo.vsdx", "foo.vsdx"), None);
+        assert_eq!(returned("foo.txt", "foo.txt"), None);
+    }
+
+    /// A type of our own, one no application declares, prefers the extension it was made for.
+    fn own_type(ext: &str) -> Option<String> {
+        Some(ext.to_ascii_lowercase())
+    }
+
+    #[test]
+    fn a_panel_is_given_our_own_types_where_the_systems_prefer_another_extension() {
+        for ext in VISIO {
+            assert_eq!(
+                panel_naming(&exts(&[ext]), libreoffice, own_type),
+                PanelNaming::Ours,
+                "{ext}"
+            );
+        }
+        // A format whose system types prefer its extensions gets those
+        assert_eq!(
+            panel_naming(&exts(&["diacraft"]), libreoffice, own_type),
+            PanelNaming::Systems
+        );
+        // Where no type of ours can be made that prefers every extension, no types
+        assert_eq!(
+            panel_naming(&exts(&["vsdx"]), libreoffice, |_| None),
+            PanelNaming::Free
+        );
+        assert_eq!(
+            panel_naming(&exts(&["vsdx"]), libreoffice, libreoffice),
+            PanelNaming::Free
+        );
+        assert_eq!(
+            panel_naming(&exts(&["*"]), libreoffice, own_type),
+            PanelNaming::Free
+        );
+    }
+
+    /// The name returned for a save panel that returned `raw` with `field` in its name field,
+    /// for the format `vsdx` on a Mac with LibreOffice.
+    fn kept(naming: PanelNaming, raw: &str, field: &str) -> Option<String> {
+        let selected = exts(&["vsdx"]);
+        let substitutes = substitute_extensions(&selected, libreoffice);
+        corrected_name(naming, raw, field, &selected, &substitutes)
+    }
+
+    #[test]
+    fn a_vsd_the_person_chose_to_keep_stays_when_the_panel_has_our_types() {
+        // The panel asked: "Use .vsd, Use .vsdx or Cancel", and the person answered
+        assert_eq!(kept(PanelNaming::Ours, "foo.vsd", "foo.vsd"), None);
+        // It returned `vsd` although the name field kept our extension
+        assert_eq!(
+            kept(PanelNaming::Ours, "foo.vsd", "foo.vsdx"),
+            Some("foo.vsdx".to_string())
+        );
+        assert_eq!(
+            kept(PanelNaming::Ours, "foo", "foo"),
+            Some("foo.vsdx".to_string())
+        );
+        assert_eq!(kept(PanelNaming::Ours, "foo.vsdx", "foo.vsdx"), None);
+    }
+
+    #[test]
+    fn a_vsd_is_replaced_when_the_panel_has_no_types_to_write_it_itself() {
+        assert_eq!(
+            kept(PanelNaming::Free, "foo.vsd", "foo.vsd"),
+            Some("foo.vsdx".to_string())
+        );
+        assert_eq!(kept(PanelNaming::Free, "foo.txt", "foo.txt"), None);
+    }
+
+    #[test]
+    fn a_format_the_system_types_serve_is_never_corrected() {
+        assert_eq!(kept(PanelNaming::Systems, "foo.vsd", "foo.vsdx"), None);
+        assert_eq!(kept(PanelNaming::Systems, "foo", "foo"), None);
+    }
+
     #[test]
     fn the_name_field_is_returned_when_the_panel_changed_its_extension() {
-        let returned = |raw: &str, field: &str| returned_name(raw, field, &exts(&["fancy", "fz"]));
+        let returned =
+            |raw: &str, field: &str| returned_name(raw, field, &exts(&["fancy", "fz"]), &[]);
         assert_eq!(
             returned("Untitled.other", "Untitled.fancy"),
             Some("Untitled.fancy".to_string())
@@ -465,7 +758,8 @@ mod tests {
 
     #[test]
     fn a_returned_name_that_has_an_extension_the_format_lists_stays() {
-        let returned = |raw: &str, field: &str| returned_name(raw, field, &exts(&["fancy", "fz"]));
+        let returned =
+            |raw: &str, field: &str| returned_name(raw, field, &exts(&["fancy", "fz"]), &[]);
         assert_eq!(returned("Untitled.fancy", "Untitled.fancy"), None);
         assert_eq!(returned("Untitled.FZ", "Untitled.fancy"), None);
         assert_eq!(returned("Untitled.fz", ""), None);
@@ -473,7 +767,7 @@ mod tests {
 
     #[test]
     fn a_name_field_that_is_not_the_returned_file_is_not_used() {
-        let returned = |raw: &str, field: &str| returned_name(raw, field, &exts(&["fancy"]));
+        let returned = |raw: &str, field: &str| returned_name(raw, field, &exts(&["fancy"]), &[]);
         // Another stem
         assert_eq!(returned("Holiday.other", "Untitled.fancy"), None);
         // An extension the format does not list
@@ -484,13 +778,14 @@ mod tests {
 
     #[test]
     fn a_typed_extension_stays_when_the_name_field_has_it_too() {
-        let returned = |raw: &str, field: &str| returned_name(raw, field, &exts(&["fancy"]));
+        let returned = |raw: &str, field: &str| returned_name(raw, field, &exts(&["fancy"]), &[]);
         assert_eq!(returned("Untitled.txt", "Untitled.txt"), None);
     }
 
     #[test]
     fn a_returned_name_with_no_extension_gets_the_first_extension_when_the_name_field_has_none() {
-        let returned = |raw: &str, field: &str| returned_name(raw, field, &exts(&["fancy", "fz"]));
+        let returned =
+            |raw: &str, field: &str| returned_name(raw, field, &exts(&["fancy", "fz"]), &[]);
         assert_eq!(
             returned("Untitled", "Untitled"),
             Some("Untitled.fancy".to_string())
@@ -506,11 +801,11 @@ mod tests {
     fn a_format_that_accepts_any_name_never_changes_a_returned_name() {
         for any in [&[][..], &["*"][..], &[""][..]] {
             assert_eq!(
-                returned_name("Untitled", "Untitled.fancy", &exts(any)),
+                returned_name("Untitled", "Untitled.fancy", &exts(any), &[]),
                 None
             );
             assert_eq!(
-                returned_name("Untitled.other", "Untitled.fancy", &exts(any)),
+                returned_name("Untitled.other", "Untitled.fancy", &exts(any), &[]),
                 None
             );
         }
