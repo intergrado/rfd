@@ -135,6 +135,25 @@ pub(super) fn panel_naming(
     }
 }
 
+/// The index, in `selected`, of the type a panel with types of our own should hold as its current
+/// type for the name `name`: the one of the name's extension, else the first. `None` when the panel
+/// should be left alone, which is any other `naming`.
+///
+/// The panel keeps the current type of the name it held when the allowed types change (the one an
+/// installed application declares for a Visio extension, say) and rewrites the name to the extension
+/// that type prefers.
+pub(super) fn current_type(naming: PanelNaming, name: &str, selected: &[String]) -> Option<usize> {
+    if naming != PanelNaming::Ours {
+        return None;
+    }
+    let named = split_extension(name).and_then(|(_, extension)| {
+        selected
+            .iter()
+            .position(|candidate| candidate.eq_ignore_ascii_case(extension))
+    });
+    Some(named.unwrap_or(0))
+}
+
 /// The name to return for a save panel that returned `raw`, or `None` when `raw` should stay, for
 /// a format the panel was told of as `naming`. See [`returned_name`] for the other arguments.
 pub(super) fn corrected_name(
@@ -726,6 +745,29 @@ mod tests {
     fn a_format_the_system_types_serve_is_never_corrected() {
         assert_eq!(kept(PanelNaming::Systems, "foo.vsd", "foo.vsdx"), None);
         assert_eq!(kept(PanelNaming::Systems, "foo", "foo"), None);
+    }
+
+    /// Measured on macOS 26.7.3: after a switch from one Visio format to another the panel keeps
+    /// the current type of the old name, LibreOffice's, and rewrites the name to `.vsd` unless the
+    /// current type is set to the format's own.
+    #[test]
+    fn a_panel_with_our_types_is_given_the_current_type_of_the_names_extension() {
+        let current =
+            |naming, name: &str, selected: &[&str]| current_type(naming, name, &exts(selected));
+        assert_eq!(
+            current(PanelNaming::Ours, "Drawing3.vssm", &["vssm"]),
+            Some(0)
+        );
+        assert_eq!(
+            current(PanelNaming::Ours, "x.JPEG", &["jpg", "jpeg"]),
+            Some(1)
+        );
+        // A name with no extension, or another one, is for the format's first type
+        assert_eq!(current(PanelNaming::Ours, "Drawing3", &["vssm"]), Some(0));
+        assert_eq!(current(PanelNaming::Ours, "notes.txt", &["vssm"]), Some(0));
+        // The system's own types and a panel with no types are left as they are
+        assert_eq!(current(PanelNaming::Systems, "x.odg", &["odg"]), None);
+        assert_eq!(current(PanelNaming::Free, "x.vsdx", &["vsdx"]), None);
     }
 
     #[test]

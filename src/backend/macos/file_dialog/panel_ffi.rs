@@ -357,16 +357,33 @@ define_class!(
 
             apply_format(&ivars.panel, option, ivars.original);
 
-            if let Some(renamed) = renamed {
+            if let Some(renamed) = &renamed {
                 unsafe {
                     ivars
                         .panel
-                        .setNameFieldStringValue(&NSString::from_str(&renamed))
+                        .setNameFieldStringValue(&NSString::from_str(renamed))
                 };
             }
+
+            set_current_type(&ivars.panel, option, renamed.as_deref().unwrap_or(&name));
         }
     }
 );
+
+/// Sets the panel's current type to the format's own for `name`, see `save_name::current_type`.
+/// It is set after the name, which is the order that keeps the name (measured on macOS 26.7.3).
+/// Panels before macOS 15 have no current type.
+fn set_current_type(panel: &NSSavePanel, option: &FormatOption, name: &str) {
+    let Some(index) = save_name::current_type(option.naming, name, &option.extensions) else {
+        return;
+    };
+    let Some(utype) = option.types.iter().nth(index) else {
+        return;
+    };
+    if panel.respondsToSelector(sel!(setCurrentContentType:)) {
+        panel.setCurrentContentType(Some(&utype));
+    }
+}
 
 impl SavePanelHandler {
     fn new(
