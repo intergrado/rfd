@@ -1,5 +1,5 @@
 use core::str;
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -324,6 +324,8 @@ struct SavePanelHandlerIvars {
     selected: Cell<usize>,
     // What the panel's settings were before a format changed them
     original: PanelSettings,
+    // The line under the format list, when a format has one, see `save_name::format_note`
+    note: OnceCell<Retained<NSTextField>>,
 }
 
 define_class!(
@@ -376,6 +378,7 @@ define_class!(
             }
 
             set_current_type(&ivars.panel, option, shown.as_deref().unwrap_or(&name));
+            self.show_note(option);
         }
     }
 );
@@ -409,8 +412,29 @@ impl SavePanelHandler {
             file_name,
             selected: Cell::new(0),
             original,
+            note: OnceCell::new(),
         });
         unsafe { msg_send![super(this), init] }
+    }
+
+    /// Takes the line under the format list, and writes the first format's on it.
+    fn set_note(&self, note: Retained<NSTextField>) {
+        let ivars = self.ivars();
+        // Set once, when the accessory view is built
+        let _ = ivars.note.set(note);
+        if let Some(first) = ivars.options.first() {
+            self.show_note(first);
+        }
+    }
+
+    /// Writes the format's line under the format list, or hides the line for a format with none.
+    fn show_note(&self, option: &FormatOption) {
+        let Some(field) = self.ivars().note.get() else {
+            return;
+        };
+        let words = save_name::format_note(&option.extensions);
+        field.setStringValue(&NSString::from_str(words.as_deref().unwrap_or("")));
+        field.setHidden(words.is_none());
     }
 
     /// Gives the panel what the first format needs, the one that is selected when it opens.
@@ -451,13 +475,23 @@ fn build_format_accessory_view(
     mtm: MainThreadMarker,
     filters: &[Filter],
     label_text: &str,
-) -> (Retained<NSView>, Retained<NSPopUpButton>) {
+) -> (
+    Retained<NSView>,
+    Retained<NSPopUpButton>,
+    Option<Retained<NSTextField>>,
+) {
     // NSSavePanel doesn't add its own padding around the accessory view, so the
     // view's height needs enough slack above/below the controls (once centered)
     // to avoid feeling cramped against the file list and the button row.
-    let view_height = 44.0;
+    let row_height = 44.0;
     let popup_width = 220.0;
     let popup_height = 25.0;
+    // A line under the format list, only when one of the formats has one to show
+    let has_note = filters
+        .iter()
+        .any(|filter| save_name::format_note(&filter.extensions).is_some());
+    let note_height = if has_note { 18.0 } else { 0.0 };
+    let view_height = row_height + note_height;
 
     // `labelWithString` already sizes the field to fit, but `sizeToFit` makes that
     // explicit and lets us read back the real (font-metric-based) size below,
@@ -488,13 +522,16 @@ fn build_format_accessory_view(
     };
 
     unsafe {
-        label.setFrameOrigin(NSPoint::new(0.0, (view_height - label_size.height) / 2.0));
+        label.setFrameOrigin(NSPoint::new(
+            0.0,
+            note_height + (row_height - label_size.height) / 2.0,
+        ));
     }
 
     let popup = unsafe { NSPopUpButton::new(mtm) };
     unsafe {
         popup.setFrame(NSRect::new(
-            NSPoint::new(popup_x, (view_height - popup_height) / 2.0),
+            NSPoint::new(popup_x, note_height + (row_height - popup_height) / 2.0),
             NSSize::new(popup_width, popup_height),
         ))
     };
@@ -507,7 +544,22 @@ fn build_format_accessory_view(
         view.addSubview(&popup);
     }
 
-    (view, popup)
+    let note = has_note.then(|| {
+        let note = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+        // As tall as the "Format:" label, and as wide as the format list it is under
+        let origin = NSPoint::new(
+            popup_x,
+            note_height + (row_height - popup_height) / 2.0 - label_size.height,
+        );
+        note.setFrame(NSRect::new(
+            origin,
+            NSSize::new(popup_width, label_size.height),
+        ));
+        view.addSubview(&note);
+        note
+    });
+
+    (view, popup, note)
 }
 
 impl Panel {
@@ -557,7 +609,10 @@ impl Panel {
 
                 if filters.len() > 1 {
                     let label_text = opt.format_label.as_deref().unwrap_or("Format:");
-                    let (view, popup) = build_format_accessory_view(mtm, filters, label_text);
+                    let (view, popup, note) = build_format_accessory_view(mtm, filters, label_text);
+                    if let Some(note) = note {
+                        handler.set_note(note);
+                    }
 
                     unsafe {
                         popup.setTarget(Some(&handler));

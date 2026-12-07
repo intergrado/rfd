@@ -183,6 +183,16 @@ pub(super) fn name_to_set(
     renamed.or_else(|| (naming == PanelNaming::LastPart).then(|| name.to_string()))
 }
 
+/// The line to show under the format list for a format whose first extension has two parts, of
+/// which the panel's name field may show only the last: `None` for any other format, which has no
+/// line.
+pub(super) fn format_note(extensions: &[String]) -> Option<String> {
+    extensions
+        .first()
+        .filter(|ext| compound_extension::is_compound(ext))
+        .map(|ext| format!("Saved as .{ext}"))
+}
+
 /// The index, in `selected`, of the type a panel with types of our own, or of the last parts,
 /// should hold as its current type for the name `name`: the one of the name's extension, else the
 /// first. `selected` holds the extensions the panel's types are for. `None` when the panel should
@@ -361,6 +371,26 @@ mod tests {
 
     fn exts(list: &[&str]) -> Vec<String> {
         list.iter().map(|ext| ext.to_string()).collect()
+    }
+
+    #[test]
+    fn a_format_of_two_parts_has_a_line_that_names_the_whole_extension() {
+        for (extensions, line) in [
+            (&["drawio.svg"][..], Some("Saved as .drawio.svg")),
+            (&["drawio.svg", "svg"][..], Some("Saved as .drawio.svg")),
+            (&["drawio.png"][..], Some("Saved as .drawio.png")),
+            (&["drawio"][..], None),
+            (&["svg"][..], None),
+            (&["svg", "drawio.svg"][..], None),
+            (&["*"][..], None),
+            (&[][..], None),
+        ] {
+            assert_eq!(
+                format_note(&exts(extensions)).as_deref(),
+                line,
+                "{extensions:?}"
+            );
+        }
     }
 
     fn renamed(
