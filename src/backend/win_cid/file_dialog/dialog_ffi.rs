@@ -4,6 +4,7 @@ use super::com::{
     wrap_err, IFileDialog, IFileDialogV, IFileOpenDialog, IShellItem, COMDLG_FILTERSPEC,
     FILEOPENDIALOGOPTIONS, HWND,
 };
+use super::type_change::{release_sink, TypeChangeEvents};
 use crate::FileDialog;
 
 use windows_sys::{
@@ -139,6 +140,21 @@ impl DialogInner {
         let mut index = 0;
         wrap_err((v.GetFileTypeIndex)(d, &mut index))?;
         Ok(index)
+    }
+
+    /// Has the dialog call `sink` on its events, until `unadvise` with the cookie returned
+    #[inline]
+    unsafe fn advise(&self, sink: *mut c_void) -> Result<u32> {
+        let (d, v) = self.fd();
+        let mut cookie = 0;
+        wrap_err((v.Advise)(d, sink, &mut cookie))?;
+        Ok(cookie)
+    }
+
+    #[inline]
+    unsafe fn unadvise(&self, cookie: u32) -> Result<()> {
+        let (d, v) = self.fd();
+        wrap_err((v.Unadvise)(d, cookie))
     }
 
     #[inline]
@@ -321,6 +337,40 @@ impl IDialog {
 
     pub fn show(&self) -> Result<()> {
         unsafe { self.0.show(self.1) }
+    }
+
+    /// Keeps the extension of the name in step with the file type the user selects, while the
+    /// returned value lives (see `type_change`). `None` when the dialog does not take the event
+    /// sink; it then changes the name as it does by itself.
+    pub fn follow_file_type(&self, opt: &FileDialog) -> Option<FollowedFileType<'_>> {
+        let file_types = opt
+            .filters
+            .iter()
+            .map(|filter| filter.extensions.clone())
+            .collect();
+        // Without an index of its own the dialog opens with its first file type
+        let selected = self.get_file_type_index().ok().filter(|index| *index != 0);
+        let sink =
+            TypeChangeEvents::create(file_types, opt.file_name.clone(), selected.unwrap_or(1));
+        // The dialog takes a reference of its own, which it drops on `Unadvise`
+        let cookie = unsafe { self.0.advise(sink) };
+        unsafe { release_sink(sink) };
+        cookie.ok().map(|cookie| FollowedFileType {
+            dialog: self,
+            cookie,
+        })
+    }
+}
+
+/// The event sink of [`IDialog::follow_file_type`], which the dialog drops when this is dropped.
+pub struct FollowedFileType<'a> {
+    dialog: &'a IDialog,
+    cookie: u32,
+}
+
+impl Drop for FollowedFileType<'_> {
+    fn drop(&mut self) {
+        let _ = unsafe { self.dialog.0.unadvise(self.cookie) };
     }
 }
 

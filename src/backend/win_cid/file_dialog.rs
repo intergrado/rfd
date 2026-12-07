@@ -1,6 +1,7 @@
 mod com;
 pub mod dialog_ffi;
 mod save_extension;
+mod type_change;
 
 use dialog_ffi::{IDialog, Result};
 
@@ -152,7 +153,9 @@ impl FileSaveDialogImpl for FileDialog {
         fn run(opt: FileDialog) -> Result<PathBuf> {
             init_com(|| {
                 let dialog = IDialog::build_save_file(&opt)?;
+                let followed = dialog.follow_file_type(&opt);
                 dialog.show()?;
+                drop(followed);
                 save_result(&dialog, &opt)
             })?
         }

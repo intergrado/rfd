@@ -189,12 +189,12 @@ pub(super) struct IFileDialogV {
     SetFileTypeIndex: unsafe extern "system" fn(this: *mut c_void, ifiletype: u32) -> HRESULT,
     pub(super) GetFileTypeIndex:
         unsafe extern "system" fn(this: *mut c_void, pifiletype: *mut u32) -> HRESULT,
-    Advise: unsafe extern "system" fn(
+    pub(super) Advise: unsafe extern "system" fn(
         this: *mut c_void,
         pfde: *mut c_void,
         pdwcookie: *mut u32,
     ) -> HRESULT,
-    Unadvise: unsafe extern "system" fn(this: *mut c_void, dwcookie: u32) -> HRESULT,
+    pub(super) Unadvise: unsafe extern "system" fn(this: *mut c_void, dwcookie: u32) -> HRESULT,
     pub(super) SetOptions:
         unsafe extern "system" fn(this: *mut c_void, fos: FILEOPENDIALOGOPTIONS) -> HRESULT,
     pub(super) GetOptions:
@@ -206,7 +206,8 @@ pub(super) struct IFileDialogV {
         unsafe extern "system" fn(this: *mut c_void, ppsi: *mut *mut c_void) -> HRESULT,
     pub(super) SetFileName:
         unsafe extern "system" fn(this: *mut c_void, pszname: PCWSTR) -> HRESULT,
-    GetFileName: unsafe extern "system" fn(this: *mut c_void, pszname: *mut PWSTR) -> HRESULT,
+    pub(super) GetFileName:
+        unsafe extern "system" fn(this: *mut c_void, pszname: *mut PWSTR) -> HRESULT,
     pub(super) SetTitle: unsafe extern "system" fn(this: *mut c_void, psztitle: PCWSTR) -> HRESULT,
     SetOkButtonLabel: unsafe extern "system" fn(this: *mut c_void, psztext: PCWSTR) -> HRESULT,
     SetFileNameLabel: unsafe extern "system" fn(this: *mut c_void, pszlabel: PCWSTR) -> HRESULT,
