@@ -2,6 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::compound_extension;
+
 /// The name to show in a save panel once the user has selected another format, or `None` when the
 /// name should stay as it is.
 ///
@@ -15,6 +17,8 @@ use std::path::{Path, PathBuf};
 /// the selected format's own. An extension the user typed is kept, and so is any extension the
 /// selected format lists, whatever its case. A format whose first extension is `*` or empty accepts
 /// any name, so it never changes one.
+///
+/// An extension of two parts that either format lists is taken as one: all of it goes, or stays.
 pub(super) fn name_for_format(
     name: &str,
     previous: &[String],
@@ -29,7 +33,8 @@ pub(super) fn name_for_format(
         return None;
     }
 
-    let Some((stem, ext)) = split_extension(name) else {
+    let known = || previous.iter().chain(selected);
+    let Some((stem, ext)) = split_name(name, known()) else {
         // No extension, or only dots at the end
         let stem = name.trim_end_matches('.');
         return (!stem.is_empty()).then(|| format!("{stem}.{new_ext}"));
@@ -38,7 +43,7 @@ pub(super) fn name_for_format(
         return None;
     }
     let suggested_ext = suggested
-        .and_then(split_extension)
+        .and_then(|suggested| split_name(suggested, known()))
         .map(|(_, suggested_ext)| suggested_ext);
     let was_ours = has_extension(previous, ext)
         || suggested_ext.is_some_and(|suggested_ext| suggested_ext.eq_ignore_ascii_case(ext));
@@ -75,6 +80,9 @@ pub(super) fn format_is_exact(
 /// application may declare one type for several extensions whose preferred extension is not the
 /// format's (LibreOffice gives `vsd` for every Visio extension), so a name the format gave can come
 /// back with that one. A format whose types prefer their own extensions has none.
+///
+/// No type is of an extension of two parts: the panel knows only the last part, so it can write
+/// that one, or the preferred extension of its type, in place of the whole.
 pub(super) fn substitute_extensions(
     extensions: &[String],
     preferred: impl Fn(&str) -> Option<String>,
@@ -84,7 +92,13 @@ pub(super) fn substitute_extensions(
         .iter()
         .filter(|ext| !ext.is_empty() && *ext != "*")
     {
-        if let Some(other) = preferred(ext) {
+        let written = if compound_extension::is_compound(ext) {
+            let last = compound_extension::last_part(ext);
+            [Some(last.to_string()), preferred(last)]
+        } else {
+            [preferred(ext), None]
+        };
+        for other in written.into_iter().flatten() {
             if !has_extension(extensions, &other) && !has_extension(&substitutes, &other) {
                 substitutes.push(other);
             }
@@ -117,6 +131,10 @@ pub(super) enum PanelNaming {
     /// No types, with every name allowed: the panel writes the extension that the type of the
     /// name prefers.
     Free,
+    /// The format has an extension of two parts, of which no system has a type. The panel is
+    /// given the types of the last parts ([`panel_extensions`]), with every name allowed, and the
+    /// whole extension is kept by [`name_for_format`] and [`returned_name`].
+    LastPart,
 }
 
 /// What to tell a save panel of a format. `systems` gives the preferred extension of the type the
@@ -126,7 +144,12 @@ pub(super) fn panel_naming(
     systems: impl Fn(&str) -> Option<String>,
     ours: impl Fn(&str) -> Option<String>,
 ) -> PanelNaming {
-    if format_is_exact(extensions, systems) {
+    if extensions
+        .iter()
+        .any(|ext| compound_extension::is_compound(ext))
+    {
+        PanelNaming::LastPart
+    } else if format_is_exact(extensions, systems) {
         PanelNaming::Systems
     } else if format_is_exact(extensions, ours) {
         PanelNaming::Ours
@@ -135,15 +158,41 @@ pub(super) fn panel_naming(
     }
 }
 
-/// The index, in `selected`, of the type a panel with types of our own should hold as its current
-/// type for the name `name`: the one of the name's extension, else the first. `None` when the panel
-/// should be left alone, which is any other `naming`.
+/// The extensions a panel can be given types for: the last part of each of `extensions`, each once.
+pub(super) fn panel_extensions(extensions: &[String]) -> Vec<String> {
+    let mut last_parts: Vec<String> = Vec::new();
+    for ext in extensions {
+        let last = compound_extension::last_part(ext);
+        if !has_extension(&last_parts, last) {
+            last_parts.push(last.to_string());
+        }
+    }
+    last_parts
+}
+
+/// The name to set in the name field after a switch of format, or `None` to leave the field alone.
+/// `name` is what the field held and `renamed` what [`name_for_format`] gave.
+///
+/// A panel given the types of the last parts can change the name in the field when the types
+/// change, so the whole name is set even when it stays as it was.
+pub(super) fn name_to_set(
+    naming: PanelNaming,
+    name: &str,
+    renamed: Option<String>,
+) -> Option<String> {
+    renamed.or_else(|| (naming == PanelNaming::LastPart).then(|| name.to_string()))
+}
+
+/// The index, in `selected`, of the type a panel with types of our own, or of the last parts,
+/// should hold as its current type for the name `name`: the one of the name's extension, else the
+/// first. `selected` holds the extensions the panel's types are for. `None` when the panel should
+/// be left alone, which is any other `naming`.
 ///
 /// The panel keeps the current type of the name it held when the allowed types change (the one an
 /// installed application declares for a Visio extension, say) and rewrites the name to the extension
 /// that type prefers.
 pub(super) fn current_type(naming: PanelNaming, name: &str, selected: &[String]) -> Option<usize> {
-    if naming != PanelNaming::Ours {
+    if !matches!(naming, PanelNaming::Ours | PanelNaming::LastPart) {
         return None;
     }
     let named = split_extension(name).and_then(|(_, extension)| {
@@ -167,7 +216,10 @@ pub(super) fn corrected_name(
         PanelNaming::Systems => None,
         // A name that ends in another type's extension is one the panel asked about
         PanelNaming::Ours => returned_name(raw, field, selected, &[]),
-        PanelNaming::Free => returned_name(raw, field, selected, substitutes),
+        // The last part alone is what the panel writes for a format of two parts
+        PanelNaming::Free | PanelNaming::LastPart => {
+            returned_name(raw, field, selected, substitutes)
+        }
     }
 }
 
@@ -203,7 +255,7 @@ pub(super) fn returned_name(
     substitutes: &[String],
 ) -> Option<String> {
     let lists = |name: &str| {
-        split_extension(name).is_some_and(|(_, extension)| has_extension(selected, extension))
+        split_name(name, selected).is_some_and(|(_, extension)| has_extension(selected, extension))
     };
     let first = selected
         .first()
@@ -211,7 +263,7 @@ pub(super) fn returned_name(
     if lists(raw) {
         return None;
     }
-    if lists(field) && stem(raw) == stem(field) {
+    if lists(field) && stem(raw, selected) == stem(field, selected) {
         return Some(field.to_string());
     }
     if let Some((stem, extension)) = split_extension(raw) {
@@ -275,9 +327,19 @@ pub(super) fn replace_question(path: &Path) -> (String, String) {
     (title, text)
 }
 
-/// The part of `name` before its extension, or the whole name when it has none.
-fn stem(name: &str) -> &str {
-    split_extension(name).map_or_else(|| name.trim_end_matches('.'), |(stem, _)| stem)
+/// The part of `name` before its extension, or the whole name when it has none. `known` holds the
+/// extensions, of which those of two parts are taken as one.
+fn stem<'a>(name: &'a str, known: &[String]) -> &'a str {
+    split_name(name, known).map_or_else(|| name.trim_end_matches('.'), |(stem, _)| stem)
+}
+
+/// The part of `name` before its extension, and the extension: one of two parts that `known`
+/// holds, else what follows the last dot (see [`split_extension`]).
+fn split_name<'name, 'known>(
+    name: &'name str,
+    known: impl IntoIterator<Item = &'known String>,
+) -> Option<(&'name str, &'name str)> {
+    compound_extension::split(name, known).or_else(|| split_extension(name))
 }
 
 /// The part of `name` before its extension, and the extension. A leading dot does not start an
@@ -851,6 +913,206 @@ mod tests {
                 None
             );
         }
+    }
+
+    /// What the system gives for the extensions DiaCraft's formats end in, on a Mac (read on
+    /// macOS 26.7.3 with `UTType(filenameExtension:)`): no type for an extension of two parts,
+    /// `drawio.svg` or `drawio.png`.
+    fn pictures(ext: &str) -> Option<String> {
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "drawio" | "svg" | "png" | "diacraft"
+        )
+        .then(|| ext.to_ascii_lowercase())
+    }
+
+    /// The name the panel holds after a switch from the format with the extensions `previous` to
+    /// the one with `selected`, as the panel's handler works it out. `suggested` is the name the
+    /// panel was opened with.
+    fn after_switch(name: &str, previous: &[&str], suggested: &str, selected: &[&str]) -> String {
+        let previous = exts(previous);
+        let selected = exts(selected);
+        let replaceable = replaceable_extensions(
+            &previous,
+            &substitute_extensions(&previous, pictures),
+            &substitute_extensions(&selected, pictures),
+        );
+        name_for_format(name, &replaceable, Some(suggested), &selected)
+            .unwrap_or_else(|| name.to_string())
+    }
+
+    const DRAWIO: &[&str] = &["drawio"];
+    const SVG_DIAGRAM: &[&str] = &["drawio.svg"];
+    // What DiaCraft passes when the suggested name already ends in `.drawio.svg`
+    const SVG_DIAGRAM_AND_SVG: &[&str] = &["drawio.svg", "svg"];
+    const PNG_DIAGRAM: &[&str] = &["drawio.png"];
+
+    #[test]
+    fn a_switch_gives_the_whole_extension_of_two_parts() {
+        let names = [
+            ("two-shapes", DRAWIO),
+            ("two-shapes.drawio", DRAWIO),
+            ("two-shapes.diacraft", &["diacraft"][..]),
+            ("two-shapes.drawio.svg", SVG_DIAGRAM),
+            ("two-shapes.drawio.svg", SVG_DIAGRAM_AND_SVG),
+        ];
+        for (name, previous) in names {
+            for (selected, whole) in [
+                (SVG_DIAGRAM, "two-shapes.drawio.svg"),
+                (SVG_DIAGRAM_AND_SVG, "two-shapes.drawio.svg"),
+                (PNG_DIAGRAM, "two-shapes.drawio.png"),
+                (DRAWIO, "two-shapes.drawio"),
+            ] {
+                for suggested in ["two-shapes.diacraft", name] {
+                    assert_eq!(
+                        after_switch(name, previous, suggested, selected),
+                        whole,
+                        "{name} from {previous:?} to {selected:?}, opened as {suggested}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_format_of_one_part_after_a_name_of_two_drops_both() {
+        for previous in [SVG_DIAGRAM, SVG_DIAGRAM_AND_SVG] {
+            for suggested in ["two-shapes.diacraft", "two-shapes.drawio.svg"] {
+                for (selected, expected) in [
+                    (&["vsdx"][..], "two-shapes.vsdx"),
+                    (&["diacraft"][..], "two-shapes.diacraft"),
+                    (&["svg"][..], "two-shapes.svg"),
+                    (&["png"][..], "two-shapes.png"),
+                ] {
+                    assert_eq!(
+                        after_switch("two-shapes.drawio.svg", previous, suggested, selected),
+                        expected,
+                        "from {previous:?} to {selected:?}, opened as {suggested}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_name_of_a_picture_gets_the_whole_extension_of_the_diagram_in_it() {
+        // Export lists the plain pictures beside the diagrams inside them
+        assert_eq!(
+            after_switch("two-shapes.svg", &["svg"], "two-shapes.png", SVG_DIAGRAM),
+            "two-shapes.drawio.svg"
+        );
+        assert_eq!(
+            after_switch("two-shapes.png", &["png"], "two-shapes.png", PNG_DIAGRAM),
+            "two-shapes.drawio.png"
+        );
+        assert_eq!(
+            after_switch("two-shapes.pdf", &["pdf"], "two-shapes.png", SVG_DIAGRAM),
+            "two-shapes.drawio.svg"
+        );
+        // The last part alone, which the panel writes for a format of two parts
+        assert_eq!(
+            after_switch(
+                "two-shapes.svg",
+                SVG_DIAGRAM,
+                "two-shapes.diacraft",
+                PNG_DIAGRAM
+            ),
+            "two-shapes.drawio.png"
+        );
+        assert_eq!(
+            after_switch(
+                "two-shapes.png",
+                PNG_DIAGRAM,
+                "two-shapes.diacraft",
+                SVG_DIAGRAM
+            ),
+            "two-shapes.drawio.svg"
+        );
+        // Any other extension the person typed is theirs
+        assert_eq!(
+            after_switch("notes.txt", SVG_DIAGRAM, "two-shapes.diacraft", PNG_DIAGRAM),
+            "notes.txt"
+        );
+    }
+
+    #[test]
+    fn a_returned_name_gets_the_whole_extension_of_two_parts() {
+        let selected = exts(SVG_DIAGRAM);
+        let substitutes = substitute_extensions(&selected, pictures);
+        let returned = |raw: &str| returned_name(raw, raw, &selected, &substitutes);
+        // The last part alone is what the panel writes, so it cannot be told apart from it
+        assert_eq!(
+            returned("two-shapes.svg"),
+            Some("two-shapes.drawio.svg".to_string())
+        );
+        assert_eq!(returned("foo"), Some("foo.drawio.svg".to_string()));
+        // The whole one stays, and is not written twice
+        assert_eq!(returned("two-shapes.drawio.svg"), None);
+        assert_eq!(returned("two-shapes.DRAWIO.SVG"), None);
+        // Another extension the person typed stays
+        assert_eq!(returned("two-shapes.drawio.png"), None);
+        assert_eq!(returned("notes.txt"), None);
+    }
+
+    #[test]
+    fn a_panel_is_given_the_types_of_the_last_parts_of_an_extension_of_two() {
+        for extensions in [SVG_DIAGRAM, SVG_DIAGRAM_AND_SVG, PNG_DIAGRAM] {
+            // No system has a type of two parts, and no type of ours is made of one
+            assert_eq!(
+                panel_naming(&exts(extensions), pictures, |_| None),
+                PanelNaming::LastPart,
+                "{extensions:?}"
+            );
+        }
+        assert_eq!(panel_extensions(&exts(SVG_DIAGRAM)), exts(&["svg"]));
+        assert_eq!(panel_extensions(&exts(SVG_DIAGRAM_AND_SVG)), exts(&["svg"]));
+        assert_eq!(panel_extensions(&exts(PNG_DIAGRAM)), exts(&["png"]));
+        assert_eq!(
+            panel_extensions(&exts(&["jpg", "jpeg"])),
+            exts(&["jpg", "jpeg"])
+        );
+        // The types of the last parts are the system's own
+        assert_eq!(
+            panel_naming(&panel_extensions(&exts(SVG_DIAGRAM)), pictures, |_| None),
+            PanelNaming::Systems
+        );
+    }
+
+    #[test]
+    fn a_panel_with_the_types_of_the_last_parts_is_given_the_whole_name_and_its_current_type() {
+        let last = PanelNaming::LastPart;
+        // The name is set even when it stays, since the new types can change it
+        assert_eq!(
+            name_to_set(last, "two-shapes.drawio.svg", None),
+            Some("two-shapes.drawio.svg".to_string())
+        );
+        assert_eq!(
+            name_to_set(last, "x", Some("x.drawio.png".to_string())),
+            Some("x.drawio.png".to_string())
+        );
+        // Other formats leave a name that stays
+        for naming in [PanelNaming::Systems, PanelNaming::Ours, PanelNaming::Free] {
+            assert_eq!(name_to_set(naming, "x.odg", None), None);
+        }
+        assert_eq!(
+            current_type(last, "two-shapes.drawio.svg", &exts(&["svg"])),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn a_panel_with_the_types_of_the_last_parts_returns_the_whole_extension() {
+        let selected = exts(PNG_DIAGRAM);
+        let substitutes = substitute_extensions(&selected, pictures);
+        let returned = |raw: &str, field: &str| {
+            corrected_name(PanelNaming::LastPart, raw, field, &selected, &substitutes)
+        };
+        let whole = |stem: &str| Some(format!("{stem}.drawio.png"));
+        assert_eq!(returned("foo.png", "foo.png"), whole("foo"));
+        assert_eq!(returned("foo.png", "foo.drawio.png"), whole("foo"));
+        assert_eq!(returned("foo", "foo"), whole("foo"));
+        assert_eq!(returned("foo.drawio.png", "foo.drawio.png"), None);
+        assert_eq!(returned("foo.txt", "foo.txt"), None);
     }
 
     fn corrected(path: &str, renamed: Option<&str>, existing: &[&str]) -> Correction {

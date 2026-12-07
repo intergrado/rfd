@@ -150,10 +150,6 @@ fn utype_for_extension(ext: &str) -> Option<Retained<UTType>> {
     unsafe { UTType::typeWithFilenameExtension(&NSString::from_str(ext)) }
 }
 
-fn utypes_for_filter(filter: &Filter) -> Retained<NSArray<UTType>> {
-    utypes(&filter.extensions, utype_for_extension)
-}
-
 fn utypes(
     extensions: &[String],
     utype: impl Fn(&str) -> Option<Retained<UTType>>,
@@ -243,6 +239,8 @@ impl PanelExt for Retained<NSOpenPanel> {
 struct FormatOption {
     // The types the panel is given, see `naming`: none when it is `PanelNaming::Free`
     types: Retained<NSArray<UTType>>,
+    // The extensions `types` are for: `extensions`, or their last parts
+    typed: Vec<String>,
     extensions: Vec<String>,
     // The extensions the panel may write in place of one of `extensions`, see
     // `save_name::substitute_extensions`
@@ -258,13 +256,24 @@ impl FormatOption {
         let systems = |ext: &str| preferred_extension(utype_for_extension(ext));
         let ours = |ext: &str| preferred_extension(own_type_for_extension(ext));
         let naming = save_name::panel_naming(&filter.extensions, systems, ours);
-        let types = match naming {
-            PanelNaming::Systems => utypes_for_filter(filter),
-            PanelNaming::Ours => utypes(&filter.extensions, own_type_for_extension),
-            PanelNaming::Free => NSArray::from_retained_slice(&[]),
+        // For an extension of two parts the types are those of the last parts, which are chosen as
+        // the types of any other format are
+        let (typed, kind) = match naming {
+            PanelNaming::LastPart => {
+                let typed = save_name::panel_extensions(&filter.extensions);
+                let kind = save_name::panel_naming(&typed, systems, ours);
+                (typed, kind)
+            }
+            _ => (filter.extensions.clone(), naming),
+        };
+        let types = match kind {
+            PanelNaming::Systems => utypes(&typed, utype_for_extension),
+            PanelNaming::Ours => utypes(&typed, own_type_for_extension),
+            PanelNaming::Free | PanelNaming::LastPart => NSArray::from_retained_slice(&[]),
         };
         Self {
             types,
+            typed,
             extensions: filter.extensions.clone(),
             substitutes: save_name::substitute_extensions(&filter.extensions, systems),
             naming,
@@ -291,13 +300,13 @@ impl PanelSettings {
 }
 
 /// Gives the panel what the format needs: its types and, for the system's own, the panel's own
-/// settings (`original`). For types of our own, or none, other file types are allowed, and the
-/// extension is shown: a panel that hides the extension takes the type of the name from the
-/// extension in the name field, and returns the preferred extension of that type.
+/// settings (`original`). For types of our own, types of the last parts, or none, other file types
+/// are allowed, and the extension is shown: a panel that hides the extension takes the type of the
+/// name from the extension in the name field, and returns the preferred extension of that type.
 fn apply_format(panel: &NSSavePanel, option: &FormatOption, original: PanelSettings) {
     let (other, hidden) = match option.naming {
         PanelNaming::Systems => (original.allows_other_file_types, original.extension_hidden),
-        PanelNaming::Ours | PanelNaming::Free => (true, false),
+        PanelNaming::Ours | PanelNaming::Free | PanelNaming::LastPart => (true, false),
     };
     unsafe {
         panel.setAllowedContentTypes(&option.types);
@@ -357,15 +366,16 @@ define_class!(
 
             apply_format(&ivars.panel, option, ivars.original);
 
-            if let Some(renamed) = &renamed {
+            let shown = save_name::name_to_set(option.naming, &name, renamed);
+            if let Some(shown) = &shown {
                 unsafe {
                     ivars
                         .panel
-                        .setNameFieldStringValue(&NSString::from_str(renamed))
+                        .setNameFieldStringValue(&NSString::from_str(shown))
                 };
             }
 
-            set_current_type(&ivars.panel, option, renamed.as_deref().unwrap_or(&name));
+            set_current_type(&ivars.panel, option, shown.as_deref().unwrap_or(&name));
         }
     }
 );
@@ -374,7 +384,7 @@ define_class!(
 /// It is set after the name, which is the order that keeps the name (measured on macOS 26.7.3).
 /// Panels before macOS 15 have no current type.
 fn set_current_type(panel: &NSSavePanel, option: &FormatOption, name: &str) {
-    let Some(index) = save_name::current_type(option.naming, name, &option.extensions) else {
+    let Some(index) = save_name::current_type(option.naming, name, &option.typed) else {
         return;
     };
     let Some(utype) = option.types.iter().nth(index) else {
@@ -748,6 +758,24 @@ mod tests {
     fn formats_of_the_systems_own_types_are_exact() {
         assert!(exact(&["png"]));
         assert!(exact(&["pdf"]));
+    }
+
+    /// No system has a type of two parts: the panel is given the type of the last part.
+    #[test]
+    fn a_format_of_two_parts_gets_the_type_of_its_last_part() {
+        for (extensions, last) in [(&["drawio.svg"][..], "svg"), (&["drawio.png"][..], "png")] {
+            let option = FormatOption::new(&Filter {
+                name: "Format".to_string(),
+                extensions: extensions.iter().map(|ext| ext.to_string()).collect(),
+            });
+            assert_eq!(option.naming, PanelNaming::LastPart, "{extensions:?}");
+            let preferred = option
+                .types
+                .iter()
+                .map(|utype| preferred_extension(Some(utype)))
+                .collect::<Vec<_>>();
+            assert_eq!(preferred, [Some(last.to_string())], "{extensions:?}");
+        }
     }
 
     #[test]

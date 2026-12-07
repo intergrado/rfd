@@ -2,12 +2,16 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::compound_extension;
+
 /// The path with the first extension of the file type that was selected in the save dialog, or
 /// `None` when the path should stay as the dialog returned it.
 ///
 /// - `path` is what the dialog returned.
 /// - `file_name` is the name the dialog was opened with (`FileDialog::set_file_name`).
 /// - `extensions` holds the extensions of the selected file type.
+/// - `known` holds the extensions of every file type, of which those of two parts (`drawio.svg`)
+///   are taken as one.
 ///
 /// An extension the user typed is kept: the path only changes when it has no extension, or still
 /// has the extension of `file_name` and that extension is not one of the file type's. An extension
@@ -17,15 +21,28 @@ fn with_chosen_extension(
     path: &Path,
     file_name: Option<&str>,
     extensions: &[String],
+    known: &[String],
 ) -> Option<PathBuf> {
     let new_ext = extensions
         .first()
         .map(String::as_str)
         .filter(|ext| !ext.is_empty() && *ext != "*")?;
-    path.file_name()?;
+    let name = path.file_name()?;
 
-    let Some(ext) = extension(path) else {
-        return Some(path.with_extension(new_ext));
+    let compound = name
+        .to_str()
+        .and_then(|name| compound_extension::split(name, known));
+    let (ext, renamed) = match compound {
+        Some((stem, ext)) => (
+            ext.to_string(),
+            path.with_file_name(format!("{stem}.{new_ext}")),
+        ),
+        None => {
+            let Some(ext) = extension(path) else {
+                return Some(path.with_extension(new_ext));
+            };
+            (ext, path.with_extension(new_ext))
+        }
     };
     if extensions
         .iter()
@@ -33,10 +50,11 @@ fn with_chosen_extension(
     {
         return None;
     }
-    let suggested = file_name.and_then(|name| extension(Path::new(name)))?;
-    suggested
-        .eq_ignore_ascii_case(&ext)
-        .then(|| path.with_extension(new_ext))
+    let file_name = file_name?;
+    let suggested = compound_extension::split(file_name, known)
+        .map(|(_, suggested)| suggested.to_string())
+        .or_else(|| extension(Path::new(file_name)))?;
+    suggested.eq_ignore_ascii_case(&ext).then_some(renamed)
 }
 
 /// Like `with_chosen_extension`, for the file type the dialog reports by its `index`. That is the
@@ -49,8 +67,10 @@ pub(super) fn with_selected_file_type<'a>(
     index: Option<u32>,
 ) -> Option<PathBuf> {
     let position = usize::try_from(index?.checked_sub(1)?).ok()?;
-    let extensions = file_types.into_iter().nth(position)?;
-    with_chosen_extension(path, file_name, extensions)
+    let file_types: Vec<&[String]> = file_types.into_iter().collect();
+    let extensions = *file_types.get(position)?;
+    let known = file_types.concat();
+    with_chosen_extension(path, file_name, extensions, &known)
 }
 
 /// The extension of `path`, unless it is empty (`name.` has none)
@@ -69,7 +89,8 @@ mod tests {
     }
 
     fn renamed(path: &str, file_name: Option<&str>, extensions: &[&str]) -> Option<PathBuf> {
-        with_chosen_extension(Path::new(path), file_name, &exts(extensions))
+        let extensions = exts(extensions);
+        with_chosen_extension(Path::new(path), file_name, &extensions, &extensions)
     }
 
     #[test]
@@ -144,6 +165,48 @@ mod tests {
         }
         // Only the first extension decides
         assert_eq!(renamed("/a/Untitled", None, &["*", "png"]), None);
+    }
+
+    #[test]
+    fn an_extension_of_two_parts_is_replaced_and_kept_as_one() {
+        let types = [
+            exts(&["drawio"]),
+            exts(&["drawio.svg"]),
+            exts(&["drawio.png"]),
+            exts(&["vsdx"]),
+        ];
+        // `index` is 1-based
+        let selected = |path: &str, file_name: &str, index: u32| {
+            with_selected_file_type(
+                Path::new(path),
+                Some(file_name),
+                types.iter().map(Vec::as_slice),
+                Some(index),
+            )
+        };
+        let to = |path: &str| Some(PathBuf::from(path));
+        // Kept as it is, not written twice
+        assert_eq!(selected("/a/x.drawio.svg", "x.drawio.svg", 2), None);
+        // The whole of it goes, whatever the case
+        assert_eq!(
+            selected("/a/x.drawio.svg", "x.drawio.svg", 3),
+            to("/a/x.drawio.png")
+        );
+        assert_eq!(
+            selected("/a/x.Drawio.SVG", "x.drawio.svg", 4),
+            to("/a/x.vsdx")
+        );
+        assert_eq!(
+            selected("/a/x.drawio.svg", "x.drawio.svg", 1),
+            to("/a/x.drawio")
+        );
+        // The suggested name's one part gives way to two
+        assert_eq!(
+            selected("/a/x.drawio", "x.drawio", 2),
+            to("/a/x.drawio.svg")
+        );
+        // A name the person typed, which is not the suggested one's extension, stays
+        assert_eq!(selected("/a/y.drawio.svg", "x.vsdx", 1), None);
     }
 
     #[test]

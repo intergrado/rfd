@@ -131,12 +131,26 @@
 
 mod backend;
 
+// Extensions of two parts, which the save dialogs of macOS, Windows and the XDG portal need to
+// take apart themselves.
+#[cfg(any(
+    test,
+    target_os = "macos",
+    target_os = "windows",
+    all(rfd_unixlike, not(feature = "gtk3"), not(feature = "gtk4"))
+))]
+mod compound_extension;
+
 // What a macOS save panel is given, and what it returns, are decided by functions of strings in a
 // file of their own. The tests of every other host compile them too, so that they run without a Mac.
 #[cfg(all(test, not(target_os = "macos")))]
 #[allow(dead_code)]
 #[path = "backend/macos/file_dialog/save_name.rs"]
 mod macos_save_name;
+#[cfg(all(test, not(target_os = "windows")))]
+#[allow(dead_code)]
+#[path = "backend/win_cid/file_dialog/save_extension.rs"]
+mod windows_save_extension;
 
 mod file_handle;
 pub use file_handle::FileHandle;

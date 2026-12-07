@@ -8,6 +8,7 @@ use window_identifier::WindowIdentifier;
 
 use super::linux::zenity;
 use crate::backend::DialogFutureType;
+use crate::compound_extension;
 use crate::file_dialog::Filter;
 use crate::message_dialog::MessageDialog;
 use crate::{FileDialog, FileHandle, MessageButtons, MessageDialogResult};
@@ -273,7 +274,12 @@ impl FileSaveDialogImpl for FileDialog {
                             .find(|filter| filter.name.as_bytes() == label.as_bytes())
                     });
                     match chosen.and_then(|filter| {
-                        with_chosen_extension(&path, self.file_name.as_deref(), filter)
+                        with_chosen_extension(
+                            &path,
+                            self.file_name.as_deref(),
+                            &self.filters,
+                            filter,
+                        )
                     }) {
                         // The portal only asked to overwrite the path it returned
                         Some(renamed) if renamed.exists() => {
@@ -304,16 +310,32 @@ impl FileSaveDialogImpl for FileDialog {
 ///
 /// An extension the user typed is kept: the path is only changed when it has no extension, or
 /// still has the extension of `file_name` (the name the dialog was opened with) and that
-/// extension isn't one of the filter's.
-fn with_chosen_extension(path: &Path, file_name: Option<&str>, filter: &Filter) -> Option<PathBuf> {
+/// extension isn't one of the filter's. An extension of two parts (`drawio.svg`) that any of
+/// `filters` lists is taken as one.
+fn with_chosen_extension(
+    path: &Path,
+    file_name: Option<&str>,
+    filters: &[Filter],
+    filter: &Filter,
+) -> Option<PathBuf> {
     let new_ext = filter
         .extensions
         .first()
         .filter(|ext| !ext.is_empty() && *ext != "*")?;
-    let Some(ext) = path.extension() else {
-        return Some(path.with_extension(new_ext));
+    let known = || filters.iter().flat_map(|filter| &filter.extensions);
+    let compound = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| compound_extension::split(name, known()));
+    let (ext, renamed) = match compound {
+        Some((stem, ext)) => (ext.into(), path.with_file_name(format!("{stem}.{new_ext}"))),
+        None => {
+            let Some(ext) = path.extension() else {
+                return Some(path.with_extension(new_ext));
+            };
+            (ext.to_string_lossy(), path.with_extension(new_ext))
+        }
     };
-    let ext = ext.to_string_lossy();
     if filter
         .extensions
         .iter()
@@ -321,11 +343,15 @@ fn with_chosen_extension(path: &Path, file_name: Option<&str>, filter: &Filter) 
     {
         return None;
     }
-    let suggested = file_name.and_then(|name| Path::new(name).extension())?;
-    suggested
-        .to_string_lossy()
-        .eq_ignore_ascii_case(&ext)
-        .then(|| path.with_extension(new_ext))
+    let file_name = file_name?;
+    let suggested = compound_extension::split(file_name, known())
+        .map(|(_, suggested)| suggested.into())
+        .or_else(|| {
+            Path::new(file_name)
+                .extension()
+                .map(|suggested| suggested.to_string_lossy())
+        })?;
+    suggested.eq_ignore_ascii_case(&ext).then_some(renamed)
 }
 
 use crate::backend::AsyncFileSaveDialogImpl;
@@ -401,7 +427,8 @@ mod tests {
     }
 
     fn renamed(path: &str, file_name: Option<&str>, filter: &Filter) -> Option<PathBuf> {
-        with_chosen_extension(Path::new(path), file_name, filter)
+        let filters = std::slice::from_ref(filter);
+        with_chosen_extension(Path::new(path), file_name, filters, filter)
     }
 
     #[test]
@@ -465,5 +492,41 @@ mod tests {
             assert_eq!(renamed("/a/Untitled.psd", Some("Untitled.psd"), &any), None);
             assert_eq!(renamed("/a/Untitled", None, &any), None);
         }
+    }
+
+    #[test]
+    fn an_extension_of_two_parts_is_replaced_and_kept_as_one() {
+        let filters = [
+            filter("Diagram", &["drawio"]),
+            filter("SVG diagram", &["drawio.svg"]),
+            filter("PNG diagram", &["drawio.png"]),
+            filter("Drawing", &["vsdx"]),
+        ];
+        let selected = |path: &str, file_name: &str, index: usize| {
+            with_chosen_extension(Path::new(path), Some(file_name), &filters, &filters[index])
+        };
+        let to = |path: &str| Some(PathBuf::from(path));
+        // Kept as it is, not written twice
+        assert_eq!(selected("/a/x.drawio.svg", "x.drawio.svg", 1), None);
+        // The whole of it goes, whatever the case
+        assert_eq!(
+            selected("/a/x.drawio.svg", "x.drawio.svg", 2),
+            to("/a/x.drawio.png")
+        );
+        assert_eq!(
+            selected("/a/x.Drawio.SVG", "x.drawio.svg", 3),
+            to("/a/x.vsdx")
+        );
+        assert_eq!(
+            selected("/a/x.drawio.svg", "x.drawio.svg", 0),
+            to("/a/x.drawio")
+        );
+        // The suggested name's one part gives way to two
+        assert_eq!(
+            selected("/a/x.drawio", "x.drawio", 1),
+            to("/a/x.drawio.svg")
+        );
+        // A name the person typed, which is not the suggested one's extension, stays
+        assert_eq!(selected("/a/y.drawio.svg", "x.vsdx", 0), None);
     }
 }
